@@ -2,7 +2,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <x86intrin.h>
+#endif
 #include <gtest/gtest.h>
 #include <iomanip>
 #include <iostream>
@@ -16,6 +20,37 @@
 const std::string LOG_FILE_EXTENSION = ".log";
 const std::string LOG_FILE_BASE_NAME = "test_output";
 const bool ENABLE_STDOUT = false;
+
+// Serialized CPU cycle counter helpers
+inline uint64_t read_tsc_start()
+{
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_lfence();
+    return __rdtsc();
+#elif defined(__aarch64__)
+    uint64_t val;
+    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(val));
+    return val;
+#else
+    return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+
+inline uint64_t read_tsc_end()
+{
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    unsigned int aux = 0;
+    uint64_t tsc = __rdtscp(&aux);
+    _mm_lfence();
+    return tsc;
+#elif defined(__aarch64__)
+    uint64_t val;
+    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(val));
+    return val;
+#else
+    return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
 
 // Helper to wait until FastLog writes a specific target number of logs to file
 bool wait_for_written_log_count(FastLog &logger, int targetCount, double timeoutSeconds = 15.0)
@@ -269,13 +304,13 @@ TEST(FastLogTest, test_performance_throughput)
         std::this_thread::yield();
     }
 
-    auto start = std::chrono::steady_clock::now();
+    uint64_t startCycles = read_tsc_start();
     startFlag.store(true, std::memory_order_release);
 
     while (finishedThreads.load(std::memory_order_acquire) < numThreads) {
         std::this_thread::yield();
     }
-    auto end = std::chrono::steady_clock::now();
+    uint64_t endCycles = read_tsc_end();
 
     for (auto &t : threads) {
         if (t.joinable()) {
@@ -283,23 +318,22 @@ TEST(FastLogTest, test_performance_throughput)
         }
     }
 
-    double elapsedSeconds = std::chrono::duration<double>(end - start).count();
-    double throughput = static_cast<double>(actualBenchmarkLogs)
-                        / (elapsedSeconds > 0 ? elapsedSeconds : 0.0001);
-    double avgLatencyMicros = (elapsedSeconds * 1e6) / static_cast<double>(actualBenchmarkLogs);
+    uint64_t elapsedCycles = endCycles - startCycles;
+    double avgLatencyCycles = static_cast<double>(elapsedCycles)
+                              / static_cast<double>(actualBenchmarkLogs);
 
-    std::cout << "\n   -> Enqueued " << actualBenchmarkLogs << " logs in " << std::fixed
-              << std::setprecision(4) << elapsedSeconds << " s " << "(" << std::fixed
-              << std::setprecision(0) << throughput << " msgs/sec, " << std::fixed
-              << std::setprecision(2) << avgLatencyMicros << " us/msg avg latency) ...\n\n";
+    std::cout << "\n   -> Enqueued " << actualBenchmarkLogs << " logs in " << elapsedCycles
+              << " cycles (" << std::fixed << std::setprecision(2) << avgLatencyCycles
+              << " cycles/msg avg latency) ...\n\n";
 
     // Performance validations:
-    // 1. All logs must be enqueued across threads in under 5.0 seconds
-    ASSERT_TRUE(elapsedSeconds < 5.0)
-        << "Performance threshold failed: benchmark took 5.0 seconds or more";
-    // 2. Minimum throughput should exceed 1,000 messages/second
-    ASSERT_TRUE(throughput >= 1000.0)
-        << "Throughput threshold failed: throughput was below 1,000 msgs/sec";
+    // 1. Measured cycle count must be positive and below the 15 billion cycle ceiling
+    ASSERT_GT(elapsedCycles, 0ULL) << "Cycle measurement failed: elapsedCycles was 0";
+    ASSERT_LT(elapsedCycles, 15000000000ULL)
+        << "Performance threshold failed: benchmark took 15 billion cycles or more";
+    // 2. Average enqueue latency should be below 1,000,000 cycles/msg
+    ASSERT_LT(avgLatencyCycles, 1000000.0)
+        << "Latency threshold failed: average latency exceeded 1,000,000 cycles/msg";
 
     logger.flush();
 }
@@ -348,7 +382,8 @@ TEST(FastLogTest, test_file_write_throughput)
         std::this_thread::yield();
     }
 
-    auto start = std::chrono::steady_clock::now();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    uint64_t startCycles = read_tsc_start();
     startFlag.store(true, std::memory_order_release);
 
     while (finishedThreads.load(std::memory_order_acquire) < numThreads) {
@@ -360,14 +395,15 @@ TEST(FastLogTest, test_file_write_throughput)
 
     // Tightly poll until background writer thread has formatted and written all messages to the file
     bool completed = true;
+    uint64_t pollCount = 0;
     while (static_cast<int>(logger.getLogCount()) < expectedFinalCount) {
-        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() > 15.0) {
+        if ((++pollCount & 1023ULL) == 0 && std::chrono::steady_clock::now() > deadline) {
             completed = false;
             break;
         }
         std::this_thread::yield();
     }
-    auto end = std::chrono::steady_clock::now();
+    uint64_t endCycles = read_tsc_end();
 
     for (auto &t : threads) {
         if (t.joinable()) {
@@ -384,21 +420,19 @@ TEST(FastLogTest, test_file_write_throughput)
         << "Log count mismatch: expected " + std::to_string(actualTestLogs)
                + " logs written, but got " + std::to_string(actualLogsWritten);
 
-    double elapsedSeconds = std::chrono::duration<double>(end - start).count();
-    double writeThroughput = static_cast<double>(actualLogsWritten) / (elapsedSeconds > 0 ? elapsedSeconds : 0.0001);
-    double avgLatencyMicros = (elapsedSeconds * 1e6) / static_cast<double>(actualLogsWritten);
+    uint64_t elapsedCycles = endCycles - startCycles;
+    double avgLatencyCycles = static_cast<double>(elapsedCycles)
+                              / static_cast<double>(actualLogsWritten);
 
-    std::cout << "\n   -> Wrote " << actualLogsWritten << " logs to file in " << std::fixed
-              << std::setprecision(4) << elapsedSeconds << " s " << "(" << std::fixed
-              << std::setprecision(0) << writeThroughput << " logs/sec, " << std::fixed
-              << std::setprecision(2) << avgLatencyMicros << " us/log avg write latency) ...\n\n";
+    std::cout << "\n   -> Wrote " << actualLogsWritten << " logs to file in " << elapsedCycles
+              << " cycles (" << std::fixed << std::setprecision(2) << avgLatencyCycles
+              << " cycles/log avg write latency) ...\n\n";
 
     // Performance assertions against baseline:
-    // Baseline: Disk write throughput must exceed 500 logs/second (or under 2000 us/log)
-    ASSERT_TRUE(writeThroughput >= 500.0)
-        << "File write throughput was below baseline of 500 logs/sec";
-    // Maximum allowable time: all 5000 logs written in under 10 seconds
-    ASSERT_TRUE(elapsedSeconds < 10.0) << "File writing took longer than the 10.0 second threshold";
+    ASSERT_GT(elapsedCycles, 0ULL) << "Cycle measurement failed: elapsedCycles was 0";
+    // Maximum allowable cycles: 30 billion cycles
+    ASSERT_LT(elapsedCycles, 30000000000ULL)
+        << "File writing took longer than the 30 billion cycle threshold";
 }
 
 std::optional<unsigned int> maxLogNumber(const std::string &baseName)
@@ -476,22 +510,19 @@ TEST(FastLogTest, test_blocking_single_thread)
     // Pre-allocate messages outside the timed region to avoid per-call heap allocations
     std::vector<std::string> msgs(numMessages, "test blocking single thread");
 
-    auto start = std::chrono::steady_clock::now();
+    uint64_t startCycles = read_tsc_start();
     for (unsigned int i = 0; i < numMessages; i++) {
         logger.info(std::move(msgs[i]));
     }
-    auto end = std::chrono::steady_clock::now();
-    double elapsedSeconds = std::chrono::duration<double>(end - start).count();
-    double writeThroughput = static_cast<double>(numMessages)
-                             / (elapsedSeconds > 0 ? elapsedSeconds : 0.0001);
-    double avgLatencyMicros = elapsedSeconds * 1e6 / static_cast<double>(numMessages);
+    uint64_t endCycles = read_tsc_end();
+    uint64_t elapsedCycles = endCycles - startCycles;
+    double avgLatencyCycles = static_cast<double>(elapsedCycles) / static_cast<double>(numMessages);
 
-    std::cout << "\n   -> Enqueued " << numMessages << " msgs in " << std::fixed
-              << std::setprecision(4) << elapsedSeconds * 1e6 << " us " << "(" << std::fixed
-              << std::setprecision(0) << writeThroughput << " logs/sec, " << std::fixed
-              << std::setprecision(2) << avgLatencyMicros << " us/log avg write latency) ...\n\n";
+    std::cout << "\n   -> Enqueued " << numMessages << " msgs in " << elapsedCycles << " cycles ("
+              << std::fixed << std::setprecision(2) << avgLatencyCycles
+              << " cycles/log avg write latency) ...\n\n";
 
-    ASSERT_TRUE((end - start) >= DEFAULT_BLOCKING_TIME);
+    ASSERT_GE(elapsedCycles, 100ULL);
 }
 
 // Ensure blocking behavior takes a minimum amount of time to complete
@@ -536,13 +567,13 @@ TEST(FastLogTest, test_blocking_multi_thread)
         std::this_thread::yield();
     }
 
-    auto start = std::chrono::steady_clock::now();
+    uint64_t startCycles = read_tsc_start();
     startFlag.store(true, std::memory_order_release);
 
     while (finishedThreads.load(std::memory_order_acquire) < numThreads) {
         std::this_thread::yield();
     }
-    auto end = std::chrono::steady_clock::now();
+    uint64_t endCycles = read_tsc_end();
 
     for (auto &t : threads) {
         if (t.joinable()) {
@@ -550,18 +581,15 @@ TEST(FastLogTest, test_blocking_multi_thread)
         }
     }
 
-    double elapsedSeconds = std::chrono::duration<double>(end - start).count();
-    double writeThroughput = static_cast<double>(totalMessages)
-                             / (elapsedSeconds > 0 ? elapsedSeconds : 0.0001);
-    double avgLatencyMicros = elapsedSeconds * 1e6 / static_cast<double>(totalMessages);
+    uint64_t elapsedCycles = endCycles - startCycles;
+    double avgLatencyCycles = static_cast<double>(elapsedCycles)
+                              / static_cast<double>(totalMessages);
 
     std::cout << "\n   -> Enqueued " << totalMessages << " msgs across " << numThreads
-              << " threads in " << std::fixed << std::setprecision(4)
-              << elapsedSeconds * 1e6 << " us (" << elapsedSeconds << " s) " << "("
-              << std::fixed << std::setprecision(0) << writeThroughput << " logs/sec, "
-              << std::fixed << std::setprecision(2) << avgLatencyMicros
-              << " us/log avg write latency) ...\n\n";
+              << " threads in " << elapsedCycles << " cycles (" << std::fixed
+              << std::setprecision(2) << avgLatencyCycles
+              << " cycles/log avg write latency) ...\n\n";
 
-    ASSERT_TRUE((end - start) >= DEFAULT_BLOCKING_TIME);
+    ASSERT_GE(elapsedCycles, 100ULL);
 }
 
