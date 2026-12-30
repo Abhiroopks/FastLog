@@ -2,11 +2,11 @@
 #define FASTLOG_H
 
 #include "FastLog_global.h"
+#include "concurrentqueue.h"
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <fstream>
-#include <lfrb.hpp>
 #include <source_location>
 #include <string>
 #include <thread>
@@ -164,7 +164,7 @@ private:
 
     std::thread writer;
     std::atomic<bool> finished;
-    LockFreeRingBuffer<LogMsg> messages;
+    moodycamel::ConcurrentQueue<LogMsg> messages;
     std::ofstream *outputFile;
     std::string fileName;
     std::string fileBaseName;

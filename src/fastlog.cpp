@@ -19,8 +19,8 @@ LogMsg::LogMsg(const Severity level,
 
 std::chrono::nanoseconds generateJitter()
 {
-    static std::mt19937 gen{std::random_device{}()};
-    static std::uniform_int_distribution<int> dist(0, 100);
+    thread_local std::mt19937 gen{std::random_device{}()};
+    thread_local std::uniform_int_distribution<int> dist(0, 100);
     return std::chrono::nanoseconds(dist(gen));
 }
 /**
@@ -99,15 +99,13 @@ void FastLog::logMsg(const Severity level,
     }
 
     time_t timePoint = std::time(nullptr);
-    bool succ = messages.push(LogMsg(level, std::move(msg), std::move(source), timePoint, line));
-
-    if (!succ && blocking) {
-        std::chrono::nanoseconds blockingTime = DEFAULT_BLOCKING_TIME + generateJitter();
-        while (!succ) {
-            std::this_thread::sleep_for(blockingTime);
-            succ = messages.push(LogMsg(level, std::move(msg), std::move(source), timePoint, line));
+    if (blocking) {
+        while (messages.size_approx() >= logQueueSize) {
+            std::this_thread::sleep_for(DEFAULT_BLOCKING_TIME + generateJitter());
         }
     }
+
+    messages.enqueue(LogMsg(level, std::move(msg), std::move(source), timePoint, line));
 }
 
 void FastLog::info(std::string msg, const std::source_location loc)
@@ -165,22 +163,28 @@ void FastLog::critical(std::string msg, std::string source, const unsigned int l
 void FastLog::writeLoop()
 {
     LogMsg logMsg;
+    moodycamel::ConsumerToken consumerToken(messages);
+    bool needFlush = false;
 
     while (true) {
         if (finished.load()) {
             break;
         }
 
-        bool success = messages.pop(logMsg);
+        bool success = messages.try_dequeue(consumerToken, logMsg);
 
-        // got nothing from queue, restart loop.
-        if(!success){
+        // got nothing from queue, flush if requested and restart loop.
+        if (!success) {
+            if (needFlush) {
+                flushBuffer();
+                needFlush = false;
+            }
             continue;
         }
 
-        // Check if this a special flush request
+        // Check if this is a special flush request
         if (logMsg.line == 0) {
-            flushBuffer();
+            needFlush = true;
 
             // no need to process this msg, as it's just
             // a flush request.
