@@ -1,4 +1,5 @@
 #include "fastlog.h"
+#include "workload.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -591,5 +592,25 @@ TEST(FastLogTest, test_blocking_multi_thread)
               << " cycles/log avg write latency) ...\n\n";
 
     ASSERT_GE(elapsedCycles, 100ULL);
+}
+
+// Realistic multi-threaded mixed-size/frequency workload simulation
+TEST(FastLogTest, test_realistic_workload)
+{
+    WorkloadConfig config;
+    config.durationMs = 500;
+    config.logFile = "realistic_workload_test.log";
+    config.logFileMaxSize = (1 << 22); // 4 MB to exercise rotation during test
+    config.flushIntervalMs = 100;
+    config.blocking = false;
+    config.keepLogs = false;
+    config.printSummary = true;
+
+    const WorkloadStats stats = run_realistic_workload(config);
+
+    ASSERT_GE(stats.threadsUsed, 4u);
+    ASSERT_GT(stats.totalMessagesAttempted, 0ULL);
+    ASSERT_GT(stats.totalMessagesFlushed, 0ULL);
+    ASSERT_GT(stats.throughputMsgsPerSec, 0.0);
 }
 

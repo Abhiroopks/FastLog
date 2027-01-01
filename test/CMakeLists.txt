@@ -11,11 +11,22 @@ FetchContent_MakeAvailable(googletest)
 
 add_executable(FastLogTest
     main.cpp
+    workload.cpp
 )
 
 target_link_libraries(FastLogTest
     PRIVATE
         GTest::gtest_main
+        FastLogLib
+)
+
+add_executable(FastLogWorkload
+    workload_main.cpp
+    workload.cpp
+)
+
+target_link_libraries(FastLogWorkload
+    PRIVATE
         FastLogLib
 )
 
