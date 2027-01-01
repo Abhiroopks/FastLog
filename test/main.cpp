@@ -5,9 +5,6 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <x86intrin.h>
-#endif
 #include <gtest/gtest.h>
 #include <iomanip>
 #include <iostream>
@@ -21,37 +18,6 @@
 const std::string LOG_FILE_EXTENSION = ".log";
 const std::string LOG_FILE_BASE_NAME = "test_output";
 const bool ENABLE_STDOUT = false;
-
-// Serialized CPU cycle counter helpers
-inline uint64_t read_tsc_start()
-{
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    _mm_lfence();
-    return __rdtsc();
-#elif defined(__aarch64__)
-    uint64_t val;
-    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(val));
-    return val;
-#else
-    return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-#endif
-}
-
-inline uint64_t read_tsc_end()
-{
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    unsigned int aux = 0;
-    uint64_t tsc = __rdtscp(&aux);
-    _mm_lfence();
-    return tsc;
-#elif defined(__aarch64__)
-    uint64_t val;
-    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(val));
-    return val;
-#else
-    return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-#endif
-}
 
 // Helper to wait until FastLog writes a specific target number of logs to file
 bool wait_for_written_log_count(FastLog &logger, int targetCount, double timeoutSeconds = 15.0)
@@ -611,6 +577,7 @@ TEST(FastLogTest, test_realistic_workload)
     ASSERT_GE(stats.threadsUsed, 4u);
     ASSERT_GT(stats.totalMessagesAttempted, 0ULL);
     ASSERT_GT(stats.totalMessagesFlushed, 0ULL);
-    ASSERT_GT(stats.throughputMsgsPerSec, 0.0);
+    ASSERT_GT(stats.elapsedCycles, 0ULL);
+    ASSERT_GT(stats.throughputCyclesPerMsg, 0.0);
 }
 

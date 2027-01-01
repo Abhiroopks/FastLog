@@ -23,7 +23,7 @@ struct alignas(64) ThreadMetrics
     WorkerRole role = WorkerRole::HOT_PATH;
     uint64_t messagesAttempted = 0;
     uint64_t payloadBytes = 0;
-    std::vector<uint64_t> sampledLatenciesNs;
+    std::vector<uint64_t> sampledLatenciesCycles;
 };
 
 // Fast deterministic PRNG (SplitMix64) to avoid std::mt19937 overhead in hot loops
@@ -172,11 +172,10 @@ inline void measure_sampled_latency(uint64_t iter,
 {
     // Sample 1 out of every 64 log calls to keep timer overhead negligible in profiles
     if ((iter & 63ULL) == 0ULL) {
-        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t c0 = read_tsc_start();
         fn();
-        const auto t1 = std::chrono::steady_clock::now();
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
-        samples.push_back(static_cast<uint64_t>(ns > 0 ? ns : 0));
+        const uint64_t c1 = read_tsc_end();
+        samples.push_back(c1 >= c0 ? (c1 - c0) : 0ULL);
     } else {
         fn();
     }
@@ -246,7 +245,7 @@ WorkloadStats run_realistic_workload(const WorkloadConfig &config)
             } else {
                 metrics[t].role = WorkerRole::HOT_PATH;
             }
-            metrics[t].sampledLatenciesNs.reserve(4096);
+            metrics[t].sampledLatenciesCycles.reserve(4096);
         }
 
         std::atomic<unsigned int> readyThreads{0};
@@ -272,7 +271,7 @@ WorkloadStats run_realistic_workload(const WorkloadConfig &config)
                         const uint64_t workHash = simulate_app_work(rng, 16);
                         const uint64_t roll = splitmix64(rng) % 100;
 
-                        measure_sampled_latency(seq, myMetrics.sampledLatenciesNs, [&]() {
+                        measure_sampled_latency(seq, myMetrics.sampledLatenciesCycles, [&]() {
                             if (roll < 60) {
                                 log_hot_transaction(logger, t, seq, workHash, myMetrics.payloadBytes);
                             } else if (roll < 95) {
@@ -295,7 +294,7 @@ WorkloadStats run_realistic_workload(const WorkloadConfig &config)
                         for (unsigned int b = 0; b < burstSize; ++b) {
                             const uint64_t workHash = simulate_app_work(rng, 4);
                             const bool isSummary = (b == burstSize - 1);
-                            measure_sampled_latency(seq, myMetrics.sampledLatenciesNs, [&]() {
+                            measure_sampled_latency(seq, myMetrics.sampledLatenciesCycles, [&]() {
                                 log_batch_entry(logger, t, seq, workHash, isSummary, myMetrics.payloadBytes);
                             });
                             ++seq;
@@ -305,7 +304,7 @@ WorkloadStats run_realistic_workload(const WorkloadConfig &config)
                     // DIAGNOSTIC_AUDIT: lower frequency, larger structured payloads
                     while (!stopFlag.load(std::memory_order_relaxed)) {
                         const uint64_t workHash = simulate_app_work(rng, 64);
-                        measure_sampled_latency(seq, myMetrics.sampledLatenciesNs, [&]() {
+                        measure_sampled_latency(seq, myMetrics.sampledLatenciesCycles, [&]() {
                             log_diagnostic_event(logger, t, seq, workHash, myMetrics.payloadBytes);
                         });
                         ++seq;
@@ -322,6 +321,7 @@ WorkloadStats run_realistic_workload(const WorkloadConfig &config)
         }
 
         const auto startTime = std::chrono::steady_clock::now();
+        const uint64_t startCycles = read_tsc_start();
         startFlag.store(true, std::memory_order_release);
 
         const auto endDeadline = startTime + std::chrono::milliseconds(config.durationMs);
@@ -342,15 +342,15 @@ WorkloadStats run_realistic_workload(const WorkloadConfig &config)
         }
 
         logger.flush();
-        const auto endTime = std::chrono::steady_clock::now();
-        stats.elapsedSeconds = std::chrono::duration<double>(endTime - startTime).count();
+        const uint64_t endCycles = read_tsc_end();
+        stats.elapsedCycles = endCycles >= startCycles ? (endCycles - startCycles) : 0ULL;
 
         for (const auto &m : metrics) {
             stats.totalMessagesAttempted += m.messagesAttempted;
             stats.totalPayloadBytes += m.payloadBytes;
             allLatencies.insert(allLatencies.end(),
-                                m.sampledLatenciesNs.begin(),
-                                m.sampledLatenciesNs.end());
+                                m.sampledLatenciesCycles.begin(),
+                                m.sampledLatenciesCycles.end());
         }
 
 #ifdef TESTING
@@ -365,38 +365,47 @@ WorkloadStats run_realistic_workload(const WorkloadConfig &config)
         cleanup_workload_logs(config.logFile);
     }
 
-    if (stats.elapsedSeconds > 0.0) {
-        stats.throughputMsgsPerSec = static_cast<double>(stats.totalMessagesAttempted) / stats.elapsedSeconds;
-        stats.throughputMBPerSec = (static_cast<double>(stats.totalPayloadBytes) / (1024.0 * 1024.0))
-                                   / stats.elapsedSeconds;
+    if (stats.elapsedCycles > 0ULL) {
+        stats.throughputCyclesPerMsg = static_cast<double>(stats.elapsedCycles)
+                                       / static_cast<double>(stats.totalMessagesAttempted);
+        stats.throughputCyclesPerByte = static_cast<double>(stats.elapsedCycles)
+                                        / static_cast<double>(stats.totalPayloadBytes);
     }
 
     if (!allLatencies.empty()) {
         std::sort(allLatencies.begin(), allLatencies.end());
-        stats.p50LatencyNs = percentile(allLatencies, 0.50);
-        stats.p95LatencyNs = percentile(allLatencies, 0.95);
-        stats.p99LatencyNs = percentile(allLatencies, 0.99);
-        stats.maxLatencyNs = static_cast<double>(allLatencies.back());
+        stats.p50LatencyCycles = percentile(allLatencies, 0.50);
+        stats.p95LatencyCycles = percentile(allLatencies, 0.95);
+        stats.p99LatencyCycles = percentile(allLatencies, 0.99);
+        stats.maxLatencyCycles = static_cast<double>(allLatencies.back());
     }
 
     if (config.printSummary) {
-        std::cout << std::fixed << std::setprecision(2)
+        const auto oldFlags = std::cout.flags();
+        const auto oldPrec = std::cout.precision();
+        std::cout << std::setprecision(2)
                   << "\n=== FastLog Realistic Workload Summary ===\n"
                   << "  Threads:            " << stats.threadsUsed << "\n"
-                  << "  Duration:           " << stats.elapsedSeconds << " s\n"
+                  << "  Duration:           " << std::scientific
+                  << static_cast<double>(stats.elapsedCycles) << " cycles\n"
                   << "  Blocking mode:      " << (config.blocking ? "enabled" : "disabled") << "\n"
-                  << "  Messages attempted: " << stats.totalMessagesAttempted << "\n"
+                  << "  Messages attempted: " << static_cast<double>(stats.totalMessagesAttempted) << "\n"
 #ifdef TESTING
-                  << "  Messages flushed:   " << stats.totalMessagesFlushed << "\n"
+                  << "  Messages flushed:   " << static_cast<double>(stats.totalMessagesFlushed) << "\n"
 #endif
-                  << "  Payload volume:     " << (static_cast<double>(stats.totalPayloadBytes) / (1024.0 * 1024.0)) << " MB\n"
-                  << "  Throughput:         " << stats.throughputMsgsPerSec << " msgs/s ("
-                  << stats.throughputMBPerSec << " MB/s)\n"
-                  << "  Enqueue latency:    p50=" << stats.p50LatencyNs
-                  << " ns, p95=" << stats.p95LatencyNs
-                  << " ns, p99=" << stats.p99LatencyNs
-                  << " ns, max=" << stats.maxLatencyNs << " ns\n"
+                  << "  Payload volume:     " << std::fixed << std::setprecision(2)
+                  << (static_cast<double>(stats.totalPayloadBytes) / (1024.0 * 1024.0)) << " MB\n"
+                  << "  Latency:            " << std::setprecision(2) << stats.throughputCyclesPerMsg
+                  << " cycles/msg (" << std::setprecision(4) << stats.throughputCyclesPerByte
+                  << " cycles/byte)\n"
+                  << "  Enqueue latency:    " << std::scientific << std::setprecision(2)
+                  << "p50=" << stats.p50LatencyCycles
+                  << " cycles, p95=" << stats.p95LatencyCycles
+                  << " cycles, p99=" << stats.p99LatencyCycles
+                  << " cycles, max=" << stats.maxLatencyCycles << " cycles\n"
                   << "==========================================\n\n";
+        std::cout.flags(oldFlags);
+        std::cout.precision(oldPrec);
     }
 
     return stats;
