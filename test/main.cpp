@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <gtest/gtest.h>
-#include <iomanip>
 #include <iostream>
 #include <optional>
 #include <regex>
@@ -289,10 +288,6 @@ TEST(FastLogTest, test_performance_throughput)
     double avgLatencyCycles = static_cast<double>(elapsedCycles)
                               / static_cast<double>(actualBenchmarkLogs);
 
-    std::cout << "\n   -> Enqueued " << actualBenchmarkLogs << " logs in " << elapsedCycles
-              << " cycles (" << std::fixed << std::setprecision(2) << avgLatencyCycles
-              << " cycles/msg avg latency) ...\n\n";
-
     // Performance validations:
     // 1. Measured cycle count must be positive and below the 15 billion cycle ceiling
     ASSERT_GT(elapsedCycles, 0ULL) << "Cycle measurement failed: elapsedCycles was 0";
@@ -388,12 +383,6 @@ TEST(FastLogTest, test_file_write_throughput)
                + " logs written, but got " + std::to_string(actualLogsWritten);
 
     uint64_t elapsedCycles = endCycles - startCycles;
-    double avgLatencyCycles = static_cast<double>(elapsedCycles)
-                              / static_cast<double>(actualLogsWritten);
-
-    std::cout << "\n   -> Wrote " << actualLogsWritten << " logs to file in " << elapsedCycles
-              << " cycles (" << std::fixed << std::setprecision(2) << avgLatencyCycles
-              << " cycles/log avg write latency) ...\n\n";
 
     // Performance assertions against baseline:
     ASSERT_GT(elapsedCycles, 0ULL) << "Cycle measurement failed: elapsedCycles was 0";
@@ -483,11 +472,6 @@ TEST(FastLogTest, test_blocking_single_thread)
     }
     uint64_t endCycles = read_tsc_end();
     uint64_t elapsedCycles = endCycles - startCycles;
-    double avgLatencyCycles = static_cast<double>(elapsedCycles) / static_cast<double>(numMessages);
-
-    std::cout << "\n   -> Enqueued " << numMessages << " msgs in " << elapsedCycles << " cycles ("
-              << std::fixed << std::setprecision(2) << avgLatencyCycles
-              << " cycles/log avg write latency) ...\n\n";
 
     ASSERT_GE(elapsedCycles, 100ULL);
 }
@@ -549,13 +533,6 @@ TEST(FastLogTest, test_blocking_multi_thread)
     }
 
     uint64_t elapsedCycles = endCycles - startCycles;
-    double avgLatencyCycles = static_cast<double>(elapsedCycles)
-                              / static_cast<double>(totalMessages);
-
-    std::cout << "\n   -> Enqueued " << totalMessages << " msgs across " << numThreads
-              << " threads in " << elapsedCycles << " cycles (" << std::fixed
-              << std::setprecision(2) << avgLatencyCycles
-              << " cycles/log avg write latency) ...\n\n";
 
     ASSERT_GE(elapsedCycles, 100ULL);
 }
@@ -570,7 +547,7 @@ TEST(FastLogTest, test_realistic_workload)
     config.flushIntervalMs = 100;
     config.blocking = false;
     config.keepLogs = false;
-    config.printSummary = true;
+    config.printSummary = false;
 
     const WorkloadStats stats = run_realistic_workload(config);
 
