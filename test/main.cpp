@@ -1,14 +1,11 @@
 #include "fastlog.h"
+#include "workload.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <x86intrin.h>
-#endif
 #include <gtest/gtest.h>
-#include <iomanip>
 #include <iostream>
 #include <optional>
 #include <regex>
@@ -20,37 +17,6 @@
 const std::string LOG_FILE_EXTENSION = ".log";
 const std::string LOG_FILE_BASE_NAME = "test_output";
 const bool ENABLE_STDOUT = false;
-
-// Serialized CPU cycle counter helpers
-inline uint64_t read_tsc_start()
-{
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    _mm_lfence();
-    return __rdtsc();
-#elif defined(__aarch64__)
-    uint64_t val;
-    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(val));
-    return val;
-#else
-    return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-#endif
-}
-
-inline uint64_t read_tsc_end()
-{
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    unsigned int aux = 0;
-    uint64_t tsc = __rdtscp(&aux);
-    _mm_lfence();
-    return tsc;
-#elif defined(__aarch64__)
-    uint64_t val;
-    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(val));
-    return val;
-#else
-    return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-#endif
-}
 
 // Helper to wait until FastLog writes a specific target number of logs to file
 bool wait_for_written_log_count(FastLog &logger, int targetCount, double timeoutSeconds = 15.0)
@@ -322,10 +288,6 @@ TEST(FastLogTest, test_performance_throughput)
     double avgLatencyCycles = static_cast<double>(elapsedCycles)
                               / static_cast<double>(actualBenchmarkLogs);
 
-    std::cout << "\n   -> Enqueued " << actualBenchmarkLogs << " logs in " << elapsedCycles
-              << " cycles (" << std::fixed << std::setprecision(2) << avgLatencyCycles
-              << " cycles/msg avg latency) ...\n\n";
-
     // Performance validations:
     // 1. Measured cycle count must be positive and below the 15 billion cycle ceiling
     ASSERT_GT(elapsedCycles, 0ULL) << "Cycle measurement failed: elapsedCycles was 0";
@@ -421,12 +383,6 @@ TEST(FastLogTest, test_file_write_throughput)
                + " logs written, but got " + std::to_string(actualLogsWritten);
 
     uint64_t elapsedCycles = endCycles - startCycles;
-    double avgLatencyCycles = static_cast<double>(elapsedCycles)
-                              / static_cast<double>(actualLogsWritten);
-
-    std::cout << "\n   -> Wrote " << actualLogsWritten << " logs to file in " << elapsedCycles
-              << " cycles (" << std::fixed << std::setprecision(2) << avgLatencyCycles
-              << " cycles/log avg write latency) ...\n\n";
 
     // Performance assertions against baseline:
     ASSERT_GT(elapsedCycles, 0ULL) << "Cycle measurement failed: elapsedCycles was 0";
@@ -516,11 +472,6 @@ TEST(FastLogTest, test_blocking_single_thread)
     }
     uint64_t endCycles = read_tsc_end();
     uint64_t elapsedCycles = endCycles - startCycles;
-    double avgLatencyCycles = static_cast<double>(elapsedCycles) / static_cast<double>(numMessages);
-
-    std::cout << "\n   -> Enqueued " << numMessages << " msgs in " << elapsedCycles << " cycles ("
-              << std::fixed << std::setprecision(2) << avgLatencyCycles
-              << " cycles/log avg write latency) ...\n\n";
 
     ASSERT_GE(elapsedCycles, 100ULL);
 }
@@ -582,14 +533,28 @@ TEST(FastLogTest, test_blocking_multi_thread)
     }
 
     uint64_t elapsedCycles = endCycles - startCycles;
-    double avgLatencyCycles = static_cast<double>(elapsedCycles)
-                              / static_cast<double>(totalMessages);
-
-    std::cout << "\n   -> Enqueued " << totalMessages << " msgs across " << numThreads
-              << " threads in " << elapsedCycles << " cycles (" << std::fixed
-              << std::setprecision(2) << avgLatencyCycles
-              << " cycles/log avg write latency) ...\n\n";
 
     ASSERT_GE(elapsedCycles, 100ULL);
+}
+
+// Realistic multi-threaded mixed-size/frequency workload simulation
+TEST(FastLogTest, test_realistic_workload)
+{
+    WorkloadConfig config;
+    config.durationMs = 500;
+    config.logFile = "realistic_workload_test.log";
+    config.logFileMaxSize = (1 << 22); // 4 MB to exercise rotation during test
+    config.flushIntervalMs = 100;
+    config.blocking = false;
+    config.keepLogs = false;
+    config.printSummary = false;
+
+    const WorkloadStats stats = run_realistic_workload(config);
+
+    ASSERT_GE(stats.threadsUsed, 4u);
+    ASSERT_GT(stats.totalMessagesAttempted, 0ULL);
+    ASSERT_GT(stats.totalMessagesFlushed, 0ULL);
+    ASSERT_GT(stats.elapsedCycles, 0ULL);
+    ASSERT_GT(stats.throughputCyclesPerMsg, 0.0);
 }
 

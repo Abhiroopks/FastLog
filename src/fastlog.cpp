@@ -19,8 +19,8 @@ LogMsg::LogMsg(const Severity level,
 
 std::chrono::nanoseconds generateJitter()
 {
-    static std::mt19937 gen{std::random_device{}()};
-    static std::uniform_int_distribution<int> dist(0, 100);
+    thread_local std::mt19937 gen{std::random_device{}()};
+    thread_local std::uniform_int_distribution<int> dist(0, 100);
     return std::chrono::nanoseconds(dist(gen));
 }
 /**
